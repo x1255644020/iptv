@@ -1,0 +1,165 @@
+# 听书源整合包 · 角色卡
+
+> 一份给「我的听书」App 的**单文件源整合包**的角色设定卡 + 任务复盘。
+> 一句话定位：**一个 jar 包，收齐 29 个中文听书 / 评书 / 电台站点源，换包即用。**
+
+---
+
+## 一、身份标识
+
+| 项 | 内容 |
+|---|---|
+| 角色名 | 听书源整合包（听书百宝箱） |
+| 产物名 | `sources_by_all.jar` |
+| 入口包 | `com.github.eprendre.sources_by_all` |
+| 当前版本 | **29 源**（v1.0 基线 19 源 → 本次扩到 29 源） |
+| 形态 | 单个 `classes.dex`，111 KB |
+| 适用宿主 | 我的听书 / eprendre tingshu 系 App（接口由宿主运行时提供） |
+| 部署约束 | 换 jar 后**必须杀进程重启 App**（否则 App 缓存旧源列表） |
+
+---
+
+## 二、核心能力
+
+- **单包全量**：所有站点源合并进一个 jar，App 只需加载一次。
+- **多解析模式自适应**：同一框架内覆盖直链、播放页变量直链、WebView 嗅探、自研 JSON 接口、HLS 音轨、电台直播流、AES-256 解密七类取流方式。
+- **七工程去重合并**：`build_all.sh` 自动扫描 `tingshu-*` 项目、按类名去重、动态生成聚合入口，再经官方 `d8` 合并为单 dex。
+- **中文体验适配**：GBK/GB2312 老站、全国广播直播、视频音轨只出声等场景均做了兼容。
+
+---
+
+## 三、29 源全景清单（按工程分组）
+
+### A. `sources_by_apiv2`（3 源 · 官方接口）
+
+| 源类 | 中文名 | 站点 / 说明 |
+|---|---|---|
+| `BookAnTingShu` | 博看有声 | apiv2 官方接口三合一 |
+| `KuwoTingShu` | 酷我畅听 | apiv2（已去重覆盖单源酷我） |
+| `YuntuTingShu` | 云图有声 | apiv2 官方接口三合一 |
+
+### B. `sources_by_neoplay` / `sources_by_nianyin` / `sources_by_ting15`（5 源 · guoguo/neoplay 同模板）
+
+| 源类 | 中文名 | 站点 / 说明 |
+|---|---|---|
+| `NianyinTingShu` | 念音听书 | api-getneoplay 同模板 |
+| `HuanTingShu` | 幻听网 | ting65.com（neoplay 模板） |
+| `JingTingShu` | 静听网 | ting05.com（同模板，分类更细） |
+| `LianTingShu` | 恋听网 | ⚠ ting55.com，站方 CDN 失效，保留占位（非写法问题） |
+| `Ting15TingShu` | 有听网 / 听书小站 | m.ting15.com（neoplay 模板） |
+
+### C. `sources_by_xmllrt`（2 源 · 爱听 api 代理）
+
+| 源类 | 中文名 | 站点 / 说明 |
+|---|---|---|
+| `XimalayaTingShu` | 喜马拉雅 | 爱听 api 代理，约 30s/次限流 |
+| `LanRenTingShu` | 懒人听书 | 爱听 api 代理，约 30s/次限流 |
+
+### D. `sources_by_shun`（19 源 · 主力工程，含本次新增 10 源）
+
+**直链 / 老站类（9 源，早前移植）**
+
+| 源类 | 中文名 | 站点 / 取流方式 |
+|---|---|---|
+| `ZhongHuaTingShu` | 中华听书网 | tingshucn.com，页面 FonHen_JieMa 解码直链 |
+| `TianTianPingShu` | 天天评书网 | pingshu365.com，GB2312，手机版接口取直链 |
+| `DanTianFang` | 单田芳评书网 | pingshu5.net，`<audio>` 直链（仅分类） |
+| `ShengYinBaShi` | 声音巴士 | vbus.cc，电台直播，跟随重定向 |
+| `TingShuWang` | 听书网 | m.tingshuwang.cc，播放页 videourl 直链 |
+| `JiongZei` | 囧贼听书网 | jiongzei.com，播放页 `var now` 直链 |
+| `PingShuSuiShenTing` | 评书随身听 | psmp3.com，APlayer 列表，需 Referer |
+| `XiangShengSuiShenTing` | 相声随身听 | xsmp3.com，APlayer 列表，需 Referer（仅分类） |
+| `TingZhongGuo` | 听中国 | m.i275.com，APlayer 配置取直链 |
+
+**本次新增 10 源（来自 ShunSourcesMerged.zip，全部移植完成）**
+
+| 源类 | 中文名 | 站点 / 取流方式 | 类型 |
+|---|---|---|---|
+| `AiTingShu` | 爱听书 | itingshu.net | ptcms · WebView 嗅探 |
+| `LeTing` | 乐听网 | leting.vip | ptcms · WebView 嗅探 |
+| `Ting29` | 29听书网 | ting29.com | ptcms · 播放页 mp3 直链 |
+| `TingYouTingShu` | 听友听书 | tingyou.fm | 自研 JSON 接口（3 域名轮换 + 时效签名） |
+| `ShuYinFm` | 书音FM | m.mekui.com | 自研 JSON 接口（MD5 校验） |
+| `BiLiBiLi` | 哔哩哔哩 | m.bilibili.com | 视频音轨（需 buvid3 Cookie） |
+| `CCTV` | 央视听音 | tv.cctv.com | CNTV HLS，最低码率音轨 |
+| `DianTaiWang` | 电台网 | diantaiwang.com | 全国广播直播，GBK，正则解析 + 内存缓存 |
+| `QingTingFm` | 蜻蜓FM | qtfm.cn | HMAC-MD5 签名，免费 / 试听路径 |
+| `YueTingBa` | 悦听吧 | yuetingba.cn | AES-256-CBC 解密 efi + 服务器列表 |
+
+---
+
+## 四、技术规格
+
+| 项 | 规格 |
+|---|---|
+| 语言 / 版本 | Kotlin 1.8（`-jvm-target 1.8`） |
+| 合并工具 | 官方 `d8`（base 接口不进 dex，由宿主 App 运行时提供） |
+| 依赖 | `org.json`（JSON 解析）、`java.security` / `javax.crypto`（MD5 / HMAC-MD5 / AES 标准库） |
+| 入口机制 | 聚合入口只收 `object` 声明的源（抽象基类不可作为入口） |
+| 网络模型 | 源**自行发请求**（框架桩 `TingShu` 不含 `host.getJson` 等网络方法），复用 `Http` 工具类 |
+| 构建脚本 | `tingshu-all/build_all.sh`（扫描 + 去重 + 生成入口 + d8 覆盖 jar） |
+
+---
+
+## 五、使用 / 部署
+
+1. 将 `sources_by_all.jar` 推到 App 的自定义源目录（覆盖旧包）。
+2. **杀掉 App 进程并重启**（关键，否则加载的是旧源列表）。
+3. 源列表应出现上述 29 个站源；电台 / 直播 / 视频音轨类首次进入可能稍慢。
+
+---
+
+## 六、已知边界与风险
+
+- **恋听网**：站方 CDN 失效，浏览器也播不了，已按用户要求保留占位（非写法问题）。
+- **蜻蜓FM**：框架编译桩不暴露登录态 / Cookie 接口，当前仅实现**免费 / 试听**节目路径（签名令牌留空）；收费节目需在蜻蜓官方 App 内购买 / 开会员。
+- **爱听书 / 乐听网**：播放走 WebView 嗅探，依赖 App 的嗅探能力。
+- **反爬 / CDN 风险**：悦听吧、29听书网、书音FM、听友听书等受站方策略影响，个别地址可能偶发失效。
+- **喜马拉雅 / 懒人**：经爱听 api 代理，存在约 30s/次的限流。
+
+---
+
+## 七、任务复盘
+
+### 里程碑
+
+| # | 阶段 | 产出 |
+|---|---|---|
+| 1–3 | 搭建「我的听书」单文件 App、数据模型、自测交付 | App 原型 |
+| 4 | 修复 apiv2 jar 加载失败 | 可加载的 jar 基线 |
+| 5 | 移植直链 / 老站类源到 `tingshu-shun` | 9 源 |
+| 6 | 编写 `build_all.sh` 自动合并构建 | 19 源整合包 |
+| 7 | 增强 `Http` 工具 + 建 `PtCmsBase` 抽象基类 | ptcms 复用基础 |
+| 8 | 移植 ptcms 三源（爱听书 / 乐听网 / 29听书网） | +3 |
+| 9 | 移植 JSON 接口两源（听友听书 / 书音FM） | +2 |
+| 10–11 | 移植媒体 / 电台 4 源 + 悦听吧 AES 源 | +5 |
+| 12 | 合并构建并交付 29 源整合包 | **29 源** |
+
+### 关键决策
+
+- **jar 名与入口固定**：`sources_by_all.jar` + 入口包 `sources_by_all`，保证 App 侧引用稳定。
+- **Kotlin 1.8 + 官方 d8**：与宿主运行时兼容；base 不进 dex，避免重复符号。
+- **聚合只收 `object` 源**：抽象基类（如 `PtCmsBase`、`TingShu`）不作入口。
+- **恋听网保留占位**：确认是站方 CDN 失效而非写法问题，尊重用户「不用移除」的决定。
+- **蜻蜓FM 先走免费路径**：受桩能力限制，不开会员也能播大部分免费节目。
+
+### 踩坑与修复
+
+- `TingYouTingShu.kt` KDoc 中 `/h5/listening/*` 的 `/*` 破坏块注释配对 → 改为 `/h5/listening/`。
+- `RegexOption.IGNORECASE` 在 Kotlin 1.8 应为 `RegexOption.IGNORE_CASE`（DianTaiWang / YueTingBa）。
+- `Int?` 可空比较需先 `?: continue` 触发智能转换，否则无法与 `Int` 比较（YueTingBa 分页逻辑）。
+
+### 验证手段
+
+- **编译**：`tingshu-shun` 75 类编译通过，10 个新源全部成功。
+- **合并**：`build_all.sh` 输出 manifest = 29 源，单 `classes.dex`。
+- **JVM 仿真**：反射实例化 10 个 shun 源，源 ID / 名称 / `isWebViewNotRequired` 全部正确。
+- **dex 校验**：5 个新源 ID 常量确认进入 dex。
+
+### 交付物（均在 `/workspace`）
+
+- `sources_by_all.jar` — 29 源整合包
+- `sources_by_all.zip` — 安装包（jar + 说明 + 下载页 + 清单）
+- `sources_by_all_readme.txt` — 安装 / 移植说明
+- `get_sources_all.html` — 在线源清单页（29 行，新增 10 源标 ★）
+- `sources_all_character_card.md` — 本角色卡

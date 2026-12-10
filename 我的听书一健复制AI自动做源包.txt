@@ -1,0 +1,404 @@
+================================================================================
+技能包：给「我的听书」App（com.github.eprendre.tingshu）写自定义听书源
+================================================================================
+适用场景：拿到一个听书网站，要把它做成 App 能加载的 .jar 源。
+作者经验来自真实交付：全民听书 qmtsw.com / 书音FM shuyinfm.com / 听友FM tingyou.fm
+（三源合一，包名 sources_by_qmtsw，产物 sources_by_qmtsw.jar，真机可播）。
+
+全文分 10 步 + 3 个附录。第 8 节是「踩过的坑」，动工前先扫一眼，能省半天。
+
+--------------------------------------------------------------------------------
+0. 总原则（最重要的一条）
+--------------------------------------------------------------------------------
+★ 不要靠猜、不要拿别人的规则当圣旨，自己真爬网站。
+  真正决定成败的都是爬出来的细节：音频接口在哪、参数怎么签、有没有限流、
+  章节号从 0 还是 1 起、页面里那串数据到底长什么样。
+  第 3 步会给一套「爬站 → 定位音频 → 复刻算法」的固定动作。
+
+★ 交付物形态：一个 jar，里面是 classes.dex（App 只认 dex，不认裸 class）。
+  jar 名必须叫 sources_by_<包名后缀>.jar —— App 是靠 jar 名反查源包的。
+
+--------------------------------------------------------------------------------
+1. 先摸清 App 的接口契约（不看清这个，写出来的源加载都加载不了）
+--------------------------------------------------------------------------------
+官方工程：https://github.com/eprendre/tingshu （仓库里只有 CustomSources 这个 SDK 工程，
+App 本体没开源，但接口的注释写得非常清楚，务必通读 TingShu.kt）。
+
+包名：com.github.eprendre.sources_by_xxx（xxx 自己定，要和 jar 名对上）
+入口：class SourceEntry { fun getSources(): List<TingShu> }（静态/伴生对象，App 反射调用）
+
+必须实现：
+  getSourceId(): String       // 全局唯一，不能和其它源重复（用 UUID 生成器造一个）
+  getUrl(): String            // 站点首页，合法网址
+  getName(): String
+  getDesc(): String
+  search(keywords, page): Pair<List<Book>, Int>     // 第二个是最大页数，用来判断有没下一页
+  getAudioUrlExtractor(): AudioUrlExtractor
+  getCategoryMenus(): List<CategoryMenu>
+  getCategoryList(url): Category
+  getBookDetailInfo(bookUrl, loadEpisodes = true, loadFullPages = true): BookDetail
+
+数据类（字段顺序别写错）：
+  Book(coverUrl, bookUrl, title, author, artist)   // 另有 intro / sourceId 等可写字段
+  Episode(title, url)
+  BookDetail(playList, intro = "", artist = "", author = "", episodesCount = 0, coverUrl = "")
+  Category(list, currentPage, totalPage, currentUrl, nextUrl)
+  CategoryMenu(title, tabs) / CategoryTab(title, url)
+
+提取器怎么选（按优先级）：
+  1. AudioUrlJsonExtractor    站点有返回音频地址的 JSON 接口
+  2. AudioUrlJsoupExtractor   地址写在页面某个元素/内联脚本里
+  3. AudioUrlCustomExtractor  需要自己发请求、解密、签名 —— 绝大多数新站走这个
+  4. AudioUrlWebViewSniffExtractor  只能靠 WebView 播放后嗅探（兜底，慢）
+
+可选接口（按需实现）：
+  ISearchVerification  搜索被验证码拦时，让 App 弹 WebView 给用户输入（2.5.7+）
+  CoverUrlExtraHeaders 封面要带 Referer 等头（一定要先判断 coverUrl 是不是本源的）
+  AudioUrlExtraHeaders 播放地址要带额外头
+  ConfigurableSource   源自己的设置页（2.5.9+，可存账号密码等，见下）
+  ILrc / IAd / IPlaybackStateCallback / ILogin
+  ★ ILogin 注意：官方注释写明「目前仅限 WebView 类提取器支持」，
+    不用 WebView 的自定义源享受不到 App 的登录入口（全仓库只有懒人听书实现了，
+    它内部正是包了 AudioUrlWebViewSniffExtractor）。
+
+ConfigurableSource + ExternalSourcePrefs（要做源内配置就用这个）：
+  override fun getCustomConfigItems() = listOf(ConfigItem.Text("key", "标签", "默认值"))
+  取值：ExternalSourcePrefs.getString("${getSourceId()}.key", "默认值")
+  ★ 这些 App 侧的实现在 SDK 里全是 throw RuntimeException("Stub!")，
+    本地跑会炸，调用处必须包 try/catch。
+
+--------------------------------------------------------------------------------
+2. 搭工具链（不用装 Gradle / Android SDK 也能编）
+--------------------------------------------------------------------------------
+要四样东西：
+  - 绿色 JDK 18（Temurin 18.0.2.1+1）   ← 编译固定用它，官方 CustomSources 工程就要求 JDK 18
+  - kotlin-compiler-embeddable-1.8.22.jar（Maven 直接下）＋ kotlin-stdlib / kotlin-reflect
+  - 依赖 jar：jsoup / gson / okhttp / okio / rxjava / fuel（用得到啥加啥）
+  - d8.jar（官方仓库 dx_win/lib 里有），跑在绿色 JRE 11 上（r8 是 Java 11 编的，JDK8 跑不动）
+
+编译命令（关键在 -jvm-target 1.8 与 -no-stdlib）：
+  java -Dfile.encoding=UTF-8 \
+       -cp "$KCP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
+       -no-stdlib -cp "$CP" -jvm-target 1.8 -d out/classes $SRC_FILES
+
+为什么这么绕（官方 Gradle 路线踩的坑，能避开就避开）：
+  - kotlin { jvmToolchain(18) } 会把 jvmTarget 推断成 Java 18（class major 62），
+    不是官方的 52；想显式降回 1.8，Kotlin 1.8.0/1.8.22/1.9.24 在 JDK 18 上全报
+    `Kotlin could not find the required JDK tools in the Java installation`（1.8.x 只认到 JDK 17）。
+    options.release=8 / sourceCompatibility=1.8 / in-process 策略都救不回来。
+    → 所以直接命令行调 Kotlin 编译器，JDK 18 跑编译 + 产出 Java 8 字节码，两全。
+  - 走 Gradle 还要在 gradle.properties 加 org.gradle.java.installations.paths 指向 JDK18，
+    否则 jvmToolchain(18) 报 No matching toolchains found。
+  - 全局 ~/.gradle/gradle.properties 里若配了失效代理 → Connection refused，
+    临时覆盖：-Dhttp.proxyHost= -Dhttps.proxyHost= -Dhttp.proxyPort=-1 -Dhttps.proxyPort=-1
+
+打包：只把 com/github/eprendre/sources_by_xxx/** 打进 jar（和官方 gradle 配置一个意思），
+     另外建议塞一份兜底的 com/github/eprendre/tingshu/sources/ISearchVerification，
+     这样 App < 2.5.7（没有这个接口）也能加载成功。
+转 dex：
+     java -cp d8.jar com.android.tools.r8.D8 --output sources_by_xxx.jar qmtsw.jar
+
+--------------------------------------------------------------------------------
+3. 站定调研：四步定位音频（这一步做扎实，后面全是体力活）
+--------------------------------------------------------------------------------
+Step 1 抓页面：首页 / 分类页 / 搜索页 / 详情页 / 单个章节页，各存一份 HTML。
+       判定 SSR 还是 CSR：
+         - Nuxt3 的 SSR 数据在
+           <script type="application/json" data-nuxt-data="nuxt-app" id="__NUXT_DATA__">
+           里，是一个**扁平数组，元素靠整数下标互相引用**。
+           ★ 只能解一层引用（整数内联在原地），多跳会把下一条整数当指针追错。
+         - 正则要写 id="__NUXT_DATA__"[^>]*>（id 在标签最后），写 <script id= 匹配不到。
+
+Step 2 找音频：按优先级试
+       a) 章节页里直接有 <audio src> / var now="...mp3" / m3u8
+       b) 站点自己的 JSON 接口（抓包/看 JS）：搜 mp3|m4a|audio|play|token|sign|url 关键字
+       c) 移动版/播放器子域（很多站 www 站是残的，真接口在 m.xxx.com / api.xxx.com）
+       d) 都拿不到 → 只能 WebView 嗅探
+
+Step 3 复刻算法（接口要签名/加密时）：
+       ★ 先在 Python 里复刻并实测跑通，再翻译成 Kotlin。
+         原因：Python 改一行就能重跑，Kotlin 每次要 20 秒编译 + 真机验证，代价差一个量级。
+         常见件：MD5/SHA256 签名、AES-256-GCM（请求体 = 0x01||iv(12)||ct+tag 再 hex）、
+                 ChaCha20/XChaCha20 响应解密、SM4-ECB（国密，站点加密设备指纹用得上）。
+         对称/摘要算法在 Kotlin 里直接 javax.crypto / java.security.MessageDigest 就够，
+         ChaCha20 / SM4 这类 JDK 没有的要自己写轮函数（纯 Kotlin 两三百行内可搞定）。
+
+Step 4 验证真能播：拿到地址后**一定要发一次 Range 请求**看返回：
+         期望 200/206 + Content-Type: audio/mpeg。
+         只验证「接口返回了 URL」是不够的 —— 我们就有过：接口给了两个地址，
+         一个 302 到 CDN 真 MP3 能播，另一个**稳定返回 HTTP 500**，
+         之前选错了那个，手机上就是「播放出错了」。
+
+--------------------------------------------------------------------------------
+4. 写源：四个方法的写法要点
+--------------------------------------------------------------------------------
+search：返回 Pair(列表, 最大页数)。拿不到总页数但确定有下一页 → 返回当前页+1。
+        拿不到就返回 1（= 没有下一页）。
+
+getCategoryMenus：抓首页导航里形如 /listinfo-28-0.html 的链接当 tab；
+        失败要有静态兜底 tab（别返回空，App 会当成不可用）。
+        ★ 记得按 href 去重。
+
+getCategoryList：返回 Category(list, 当前页, 总页, 当前url, 下一页url)。
+
+getBookDetailInfo：
+  ★ App 在两个地方调它：列表页弹窗、播放页取全部章节。它抛异常/返回空 → App 直接报「加载出错」。
+  ★ 网络请求要重试（2~3 次），整个方法体包 try/catch，失败返回空 BookDetail 也别把异常抛出去。
+  ★ Episode 的 url 设计成**能反解出 (专辑id, 集号)** 的形式，例如
+        /audio/{分类}-{专辑}-{idx}.html   或   /albums/{专辑id}/{集号}
+    这样提取器拿到 url 就能算出要问哪一集，不用额外状态。
+  ★ 章节按集号排序；同一 href 只留一条（页面里「开始收听」按钮常和第 1 集同链接）。
+
+getAudioUrlExtractor（AudioUrlCustomExtractor.setUp { url -> ... }）：
+    返回字符串就是音频地址，返回 "" = 失败（App 弹「播放出错了」）。
+    ★ 顺手兼容一下详情 URL（万一传进来的是 /album/xxx.html，按第 1 集处理），
+      比直接返回空串报错友好。
+
+--------------------------------------------------------------------------------
+5. 音频提取：能稳住才是关键
+--------------------------------------------------------------------------------
+- 优先挑「实测能播」的那条路，次要的当兜底（见 Step 4 的 500 教训）。
+- 接口偶发 5xx：带重试（刷新时间戳 + 递增退避，5 轮以内），别让一次抖动摆烂。
+- ★ 一定要做缓存：App 默认开着「向后自动缓存」，进播放页会连着要后面几集；
+    再加上断线重连、切回同一集，同一个 (专辑, 集号) 会被问很多次。
+    一集一问地撞有频率限制的接口 = 手机上必然报错。
+    做法：HashMap<(专辑,集号), 直链> + TTL（直链有效期实测通常 2 小时，TTL 留 30~40 分钟），
+          外加后台 daemon 线程顺手预取后面 3 集。
+- ★ 令牌同理：换一次缓存复用（站点自己前端一般也缓存十几分钟），
+    别每次取链都去申请令牌。
+
+--------------------------------------------------------------------------------
+6. 本地自检（不用真机也能把 80% 的问题打出来）
+--------------------------------------------------------------------------------
+两个小程序，都跑在 JDK 18 上：
+
+  ① Harness：模拟 App 加载 jar
+     URLClassLoader → Class.forName("...SourceEntry") → getSources()
+     → 逐个 getName/getUrl/getSourceId/getCategoryMenus
+     期望：加载成功 + 源数量对 + 每个源 tabs 数合理。
+
+  ② Probe：真联网端到端，走和 App 完全一样的代码路径
+     search → getBookDetailInfo → 从集 url 反解 (专辑, 集号) → 调取链方法 → 打印直链和耗时
+     ★ 覆盖范围要等于 App 的真实调用链：搜索、分类菜单、第一个 tab 的列表、
+       详情、前几集取链、再重复问同一集（验证缓存命中，耗时应接近 0ms）。
+
+命令行跑 JVM 的两个坑：
+  - Git Bash 里给 Windows JVM 的 classpath 必须 C:/ 开头，/c/... 会被 JVM 默默忽略
+    → 表现为莫名其妙 ClassNotFoundException。
+  - 中文输出乱码：只加 -Dfile.encoding=UTF-8 不够，还要
+    -Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8。
+
+--------------------------------------------------------------------------------
+7. 打包 → 推送 → 真机
+--------------------------------------------------------------------------------
+adb push sources_by_xxx.jar \
+  /sdcard/Android/data/com.github.eprendre.tingshu/files/jars/
+adb shell chmod 444 .../jars/sources_by_xxx.jar
+adb shell am force-stop com.github.eprendre.tingshu
+
+排障：
+  - App 会把加载失败的 jar 挪到 jars/invalid/，先看你的 jar 是不是在那儿。
+  - 加载成功但一用就炸：多半是「编译用的骨架类和 App 里的对不上」
+    （官方 CustomSources 里 MyExt/Beans/AudioUrlXXX 全是 throw RuntimeException("Stub!") 的空壳）。
+    对策：别调那些 stub（典型：Jsoup.connect(url).config()），自己显式设 UA/Referer/timeout。
+  - 兜底：jar 里带一份 ISearchVerification，老版本 App 也能加载（见第 2 节）。
+  - 也可以做成订阅源，App「源管理 → 订阅」填一个返回下面格式的 URL：
+    {"version":1,"entry_package":"sources_by_xxx",
+     "download_url":"https://你的域名/sources_by_xxx.jar","update_msg":"…","support_url":""}
+
+--------------------------------------------------------------------------------
+8. 踩过的坑（按被坑概率排序，动工前务必扫一遍）
+--------------------------------------------------------------------------------
+1) Jsoup.requestBody() 不会把 GET 换成 POST。
+   忘了 .method(Method.POST) 会抛
+   ValidationException: Cannot set a request body for HTTP method GET，
+   而异常常被 extractor 的 try/catch 吞掉 → App 端只看到「播放出错了」，极难定位。
+
+2) 别依赖 Connection.config()：编译期是 stub，真机是官方实现，两边 header 不一致
+   → 请求时好时坏。所有请求显式设 UA / Referer / timeout。
+
+3) Kotlin 里字符串或注释中出现「斜杠+星号」连写会被词法器当成块注释起点（块注释还支持嵌套），
+   后面整段代码会被吞掉，报一堆 expecting member declaration / unresolved reference。
+   典型触发：Accept 头写成 "*/*"，注释里写 /api/*。写的时候避开这两个字符连写。
+
+4) 字符串插值："第$it部" 会把 $it部 当成一个标识符 → 写成 "第${it}部"。
+
+5) ★ 列表解析别用 doc.html()，要用 execute().body() 原始响应。
+   原因：Jsoup 解析再序列化会让结果块变长，带长度上限的懒正则（如 {0,3000}?</a>）
+   会把块截断 → 表现极其迷惑：同一份页面有时 10 条、有时 3 条、有时 0 条。
+   正确做法：按「下一个锚点之前」切片，块多长都不会被截断。
+
+6) 响应里的斜杠被转义成「反斜杠+斜杠」时，写 https 开头的正则匹配不到 → 用 JSON 解析取值。
+
+7) ★ 4xx/497 一定要看响应体，站点常把原因写在里面。
+   实例：接口一直返回 HTTP 497（Cloudflare 挡），响应体写着
+   {"detail":"注册或游客登录请求过于频繁"} —— 一眼就知道是游客注册限流，
+   比反复猜 UA、猜 header 快得多。
+
+8) 被限流时先找「站点自己用的那条路」。
+   实例：/api/guest 被限，但站点前端取 auth_token 走的是 /api/me（不受限），
+   换成它就绕过去了。判断依据：站点 JS 里 qi.post(zi.me) 这类调用。
+
+9) 别按标题里的「第0集」跳过片花/主题曲：
+   实测 54 本专辑 3 万多集，站点 index 恒从 1 起；标题写着第0集的只是命名习惯，
+   真实集号是 1、2，能正常播。只有真的传 0 才会 404。
+
+10) 移动端 UA 和 PC UA 返回的页面结构经常不一样，整条链路固定用同一个 UA。
+
+11) Kotlin：表达式体函数（fun f() = try { ... }）里不能用 return，要写成块体。
+
+12) 构建脚本里别整目录 rm -rf（一次删 50+ 文件会触发编辑器的批量删除保护、把流程卡住），
+    Kotlin 编译器覆盖写同名 class 就够了。
+
+13) 站点有反爬/验证码时：先穷举绕路（PC UA + 完整浏览器头、POST 搜索、m./wap. 子域、
+    其它入口），确认没有免验证端点，再考虑自己解验证码（位图模板匹配那套很有效）。
+
+--------------------------------------------------------------------------------
+9. 排错地图（App 上看到的现象 → 优先怀疑什么）
+--------------------------------------------------------------------------------
+「加载出错啦」              详情/列表请求失败或抛异常 → 给 getBookDetailInfo、
+                            getCategoryList、search 全部加重试 + try/catch
+「播放出错了」              提取器返回 "" → 先看是不是坑 1/2；再看是不是挑错了音频地址（坑里的 500）
+「搜索 0 条 / 时多时少」    坑 5（doc.html 截断）可能性最大，其次是被验证码/限流
+「章节 0 集」               详情页解析没匹配上（页面结构变了/用错 UA），或章节在 Nuxt 数据里没解对
+「能加载但播两集就失败」    没做缓存，被接口限流打中了（第 5 节）
+「手机能播但很慢」          一集一次网络往返；加预取（提前取后面 3 集）
+
+--------------------------------------------------------------------------------
+10. 交付前自检清单
+--------------------------------------------------------------------------------
+[ ] jar 名 = sources_by_<包名后缀>.jar，里面是 classes.dex
+[ ] SourceEntry.getSources() 能被反射取到，源数量/名称/url/ID 正确
+[ ] 每个源：分类菜单非空、第一个 tab 列表非空
+[ ] 搜索有结果（条数和网页一致，不能时多时少）
+[ ] 详情：封面/简介/章节数对得上，章节按集号排序、无重复
+[ ] 取链：前 4 集都能拿到地址，且**发过 Range 请求确认 206 + audio/mpeg**
+[ ] 重复问同一集命中缓存（耗时接近 0ms）
+[ ] 断网/超时等异常不会抛出源外（App 不崩）
+[ ] README 写清：站点结构、接口、签名/加密方案、已知限制、怎么编、怎么装
+
+--------------------------------------------------------------------------------
+附录 A：最小骨架（照抄改包名即可）
+--------------------------------------------------------------------------------
+package com.github.eprendre.sources_by_xxx
+
+import com.github.eprendre.tingshu.sources.*
+import com.github.eprendre.tingshu.utils.*
+import org.jsoup.Jsoup
+
+object MyTingShu : TingShu() {
+    private const val BASE = "https://example.com"
+    private const val UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) ... Safari/604.1"
+
+    private fun connect(url: String) = Jsoup.connect(url)
+        .header("User-Agent", UA).header("Referer", BASE)
+        .ignoreContentType(true).timeout(30_000)
+
+    override fun getSourceId() = "<用 UUID 生成器造一个>"
+    override fun getUrl() = BASE
+    override fun getName() = "示例源"
+    override fun getDesc() = "分类 + 搜索"
+
+    override fun search(keywords: String, page: Int): Pair<List<Book>, Int> = try {
+        val body = connect("$BASE/search?q=" + java.net.URLEncoder.encode(keywords, "utf-8"))
+            .execute().body()                      // 原始响应，别用 doc.html()
+        Pair(parseList(body), 1)
+    } catch (t: Throwable) { Pair(emptyList(), 1) }
+
+    override fun getCategoryMenus() = listOf(CategoryMenu("分类", listOf(CategoryTab("最新", "$BASE/list"))))
+    override fun getCategoryList(url: String) = try {
+        Category(parseList(connect(url).execute().body()), 1, 1, url, "")
+    } catch (t: Throwable) { Category(emptyList(), 1, 1, url, "") }
+
+    override fun getBookDetailInfo(bookUrl: String, loadEpisodes: Boolean, loadFullPages: Boolean): BookDetail {
+        return try { buildDetail(bookUrl, loadEpisodes) }
+               catch (t: Throwable) { BookDetail(emptyList(), "", "", "", 0, "") }
+    }
+
+    private fun buildDetail(bookUrl: String, loadEpisodes: Boolean): BookDetail {
+        val body = connect(bookUrl).execute().body()
+        val episodes = if (loadEpisodes) parseEpisodes(body) else emptyList()
+        return BookDetail(episodes, "", "", "", episodes.size, parseCover(body))
+    }
+
+    override fun getAudioUrlExtractor(): AudioUrlExtractor {
+        AudioUrlCustomExtractor.setUp { url ->
+            try {
+                val (albumId, idx) = parseEpisodeUrl(url) ?: return@setUp ""
+                fetchPlayUrl(albumId, idx) ?: return@setUp ""
+            } catch (t: Throwable) { "" }
+        }
+        return AudioUrlCustomExtractor
+    }
+
+    // parseList / parseEpisodes / parseCover / parseEpisodeUrl / fetchPlayUrl 自己按站点补
+    // fetchPlayUrl 里记得：查缓存 → 失败重试（刷新签名参数 + 退避）→ 成功写缓存 → 后台预取后 3 集
+}
+
+class SourceEntry {
+    companion object {
+        @JvmStatic fun getSources(): List<TingShu> = listOf(MyTingShu)
+        @JvmStatic fun getDesc() = "示例源"
+        @JvmStatic fun getCategory() = "听书"
+    }
+}
+
+--------------------------------------------------------------------------------
+附录 B：三个真实源的接口速查（都是爬出来的，可直接复用套路）
+--------------------------------------------------------------------------------
+【全民听书 qmtsw.com】
+  分类 /book/{1..24}.html，翻页 /book/{分类}-{页码}.html
+  搜索 /search.php?searchword={词}&searchtype=，翻页加 &page=N
+  详情 /show/{id}.html，播放 /play/{id}-{vfrom}-{序号}.html
+  音频在页面内联脚本 var now="https://aod.cos.tx.xmcdn.com/...m4a"
+  ★ 搜索会被「系统安全验证」拦：验证码是 PNG（include/vdimgck.php）上的算术题。
+    穷举过 PC UA、完整浏览器头、POST 搜索、m./wap./mobile. 子域、so.php/s.php —— 全部仍返验证页，
+    不存在免验证端点 → 只能自己解：SRC 抠图 → 位图模板匹配认出「数、运算符、数」→ 算答案
+    → POST /search.php?scheckAC=check... 带 searchword + validate=答案 → 拿到 server_session cookie。
+    识别率实测 60/60。配套开关：isSearchValidated()=true、getSearchDelayMs()=0。
+
+【书音FM shuyinfm.com】帝国 CMS + layui，网页播放器是残的
+  分类 /listinfo-{id}-0.html；搜索 POST /e/search/index.php（keyboard + show=title,newstext,player,playadmin）
+  详情 /album/{分类}-{专辑}.html；章节 /audio/{分类}-{专辑}-{idx}.html（idx 从 0 起）
+  音频走移动播放器：
+    GET https://m.mekui.com/ecmsapi/index.php?act=wapseries&mod=movie&id={专辑}
+        &movieId={集号(1起)}&t={秒级ts}&token=md5(参数串 + 站点密钥)
+    密钥写在 m.mekui 的前端 JS chunk 里。
+  ★ 返回两个地址，只有 SeriesUrl（api.aikeu.com）能播：302 → 酷我 CDN 真 MP3，
+    audio/mpeg、支持 Range；signed_urls（mp3.aikeu.com）直接请求稳定 500，只能兜底。
+  ★ 响应里的斜杠被转义 → 必须 JSON 解析。接口约 20% 概率 502 → 重试 5 轮。
+  ★ 一集一问，必须缓存 + 预取（App 会自动缓存后面几集）。
+
+【听友FM tingyou.fm】Nuxt3 + Pinia SSR
+  章节在 __NUXT_DATA__ 里：album-chapters-{id} → dict → chapters → 每项 {id, index, title}，
+  整数下标互相引用，**只解一层**。index 恒从 1 起。
+  音频两步换链，请求体 AES-256-GCM(key)，响应体 ChaCha20：
+    POST /api/me         body = enc("{}")                        → auth_token   ← 主路
+    POST /api/guest      同上                                    → auth_token   ← 兜底（有限流）
+    POST /api/play_token body = enc({"album_id":..,"chapter_idx":..}) → play_url
+  ★ 三个接口都必须带 Cookie: dfp=f-{日期36进制}:f-{设备指纹密文}
+    2026-10 起这个指纹是 SM4-ECB 加密的设备指纹：
+      SHA256 前 8 位取四路指纹(canvas/audio/webgl/gpu) + UA + 时区，用 | 连接；
+      密钥 = SHA256("fa317cd29b|" + YYYYMMDD) 前 16 字节；SM4-ECB(PKCS7) 后 base64。
+    老的「32 位随机 hex」会被判非法 → HTTP 497，App 端只看到「播放出错了」。
+  ★ /api/guest 有游客注册限流（497 + "注册或游客登录请求过于频繁"，一挡数小时）
+    → 改走 /api/me（站点前端自己就是这么取的），令牌缓存 12 分钟、直链缓存 40 分钟。
+  ★ 站点登录接口（没用上，记档）：POST /api/login，字段是 account + password
+    （username/phone/mobile/email 都返回 400 请求格式错误；错误凭据返回 491 用户名或密码错误）。
+
+--------------------------------------------------------------------------------
+附录 C：和站点斗法的通用手法
+--------------------------------------------------------------------------------
+1. 判定「被墙/被限流」还是「代码错」：
+   不带某 cookie → 422/401（说明请求到了后端，是校验失败）
+   带某 cookie  → 497（说明这个 cookie 触发了 WAF 规则）
+   这种 A/B 对比一下就能定位到是哪个请求头/请求体惹的祸。
+2. 换 UA / 换子域 / 换指纹 各试一次，看结果是否随之变化 → 判断是「按 IP」还是「按指纹」限流。
+3. 拿不准字段名时，挨个试常见字段名，看错误码从「格式错误」变成「凭据错误」→ 就说明字段对了
+   （第 8 节坑 7 的实例，login 接口就是这么试出 account+password 的）。
+4. 站点 JS 里找接口：搜 api/ 开头的路径、搜 play|token|sign|auth 关键字；
+   路由常写成映射表（{login:"login", guest:"guest", me:"me", play_token:"play_token"}），
+   实际请求路径是 /api/{映射值}。
+5. 接口返回的东西先看有没有过期时间/签名有效期（常见 2 小时），据此设定缓存 TTL，
+   并实测「放一段时间再请求一次」确认还能用。
+================================================================================
